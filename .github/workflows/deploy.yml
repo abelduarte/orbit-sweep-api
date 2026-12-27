@@ -5,29 +5,85 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      verify_access:
+        description: Check SSH authentication without deploying
+        type: boolean
+        default: false
 
 jobs:
   test-and-deploy:
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        if: ${{ !inputs.verify_access }}
       - uses: actions/setup-node@v4
+        if: ${{ !inputs.verify_access }}
         with:
           node-version: 22
       - run: npm test
+        if: ${{ !inputs.verify_access }}
+      - name: Authorize this deployment run
+        id: access
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          PORT: ${{ secrets.VPS_PORT || '22' }}
+          REMOTE_USER: ${{ secrets.VPS_USER }}
+          BOOTSTRAP: ${{ secrets.KRLLR_JOB_AUTH }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$(mktemp -d "$RUNNER_TEMP/ssh.XXXXXXXX")"
+          trap 'rm -rf "$dir"' EXIT
+          mkdir -p ~/.ssh
+          target="$HOST"
+          if [[ "$PORT" != 22 ]]; then target="[$HOST]:$PORT"; fi
+          printf '%s ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKjNS+dEc9AxR7eIRHYjWehdW0wX0X1A9HSef8nRwv26\n' "$target" >> ~/.ssh/known_hosts
+          printf '%s\n' "$BOOTSTRAP" > "$dir/auth"
+          ssh-keygen -q -t ed25519 -N '' -f "$dir/job"
+          public="$(cut -d' ' -f2 "$dir/job.pub")"
+          digest="$(printf '%s' "$public" | base64 -d | sha256sum | cut -d' ' -f1)"
+          proof="$(curl -fsS --retry 2 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=krllr-$digest" | jq -er .value)"
+          echo "::add-mask::$proof"
+          opts=(-p "$PORT" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes)
+          printf '%s\n%s\n' "$public" "$proof" | ssh "${opts[@]}" -i "$dir/auth" "$REMOTE_USER@$HOST" authorize-job
+          ssh "${opts[@]}" -i "$dir/job" "$REMOTE_USER@$HOST" true
+          while IFS= read -r line; do echo "::add-mask::$line"; done < "$dir/job"
+          { echo 'key<<END_JOB_KEY'; cat "$dir/job"; echo END_JOB_KEY; } >> "$GITHUB_OUTPUT"
+
+      - name: Verify deployment client
+        if: ${{ inputs.verify_access }}
+        env:
+          JOB_KEY: ${{ steps.access.outputs.key }}
+        run: |
+          set -euo pipefail
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$JOB_KEY" > "$key"
+          ssh-keygen -y -f "$key" >/dev/null
+
       - name: Install SSH key
+        if: ${{ !inputs.verify_access }}
+        env:
+          JOB_KEY: ${{ steps.access.outputs.key }}
         run: |
           mkdir -p ~/.ssh
-          printf '%s\n' "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/deploy_key
+          printf '%s\n' "$JOB_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -p "${{ secrets.VPS_PORT }}" "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
       - name: Sync files
+        if: ${{ !inputs.verify_access }}
         run: |
           rsync -az --delete -e "ssh -p ${{ secrets.VPS_PORT }} -i ~/.ssh/deploy_key" ./ "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/opt/orbit-sweep-api/"
       - name: Build and restart
+        if: ${{ !inputs.verify_access }}
         run: |
           ssh -p "${{ secrets.VPS_PORT }}" -i ~/.ssh/deploy_key "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" "cd /opt/orbit-sweep-api && sudo docker compose up -d --build"
       - name: Live health check
+        if: ${{ !inputs.verify_access }}
         run: |
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if curl --fail --silent --show-error https://abel-duarte.com/api/orbit-sweep/health; then

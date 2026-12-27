@@ -1,5 +1,10 @@
 services:
   api:
+    user: "21008:21008"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      HOME: /tmp
     build: .
     ports:
       - "127.0.0.1:42383:8080"
